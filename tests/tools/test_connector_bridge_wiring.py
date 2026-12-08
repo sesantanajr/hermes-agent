@@ -362,8 +362,8 @@ def test_search_limit_caps_the_group_across_both_legs_and_counts_total():
     assert len(matches) == 3  # limit is the per-query cap across BOTH legs
     assert all(m.startswith("connectors__") for m in matches)
     # total_available counts returned remote tools on top of the local catalog, which holds
-    # manage_connections (deferred by default); the fake MCP def is not registry-backed here.
-    assert out["total_available"] == len(matches) + 1
+    # both manage_connections (deferred by default) and mcp__github__create_issue (#164784).
+    assert out["total_available"] == len(matches) + 2
 
 
 def test_search_drops_remote_group_with_mismatched_use_case_echo():

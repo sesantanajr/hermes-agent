@@ -91,11 +91,18 @@ def _entry_search_text(td: dict[str, Any], source_label: str = "") -> str:
 
 
 def _classify_source(name: str) -> tuple[str, str]:
-    """Return (source_kind, source_name) for a registered tool name."""
+    """Return (source_kind, source_name) for a tool name (falling back to the ``mcp__<server>__``
+    prefix when an MCP schema is assembled before registry registration so the embedded bridge
+    listing stays byte-identical across registration timing)."""
     toolset = _registry_toolset(name)
-    if toolset is None:
-        return ("other", "")
-    return ("mcp" if toolset.startswith("mcp-") else "plugin", toolset)
+    if toolset is not None:
+        return ("mcp" if toolset.startswith("mcp-") else "plugin", toolset)
+    if name.startswith("mcp__"):
+        server, sep, _tool = name[5:].partition("__")
+        if sep and server:
+            return ("mcp", f"mcp-{server}")
+        return ("mcp", "")
+    return ("other", "")
 
 
 def build_catalog(tool_defs: list[dict[str, Any]]) -> list[CatalogEntry]:

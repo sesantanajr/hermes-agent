@@ -182,6 +182,60 @@ class TestClassification:
         assert "xx_unknown_tool" in names
         assert deferrable == []
 
+    def test_unregistered_mcp_prefix_defers_identically_before_and_after_registration(self):
+        """#164784: cached or late-registered ``mcp__`` tool definitions must stay deferred
+        before registry registration and produce byte-identical assembled tool_defs once registered."""
+        from tools.deferral import (
+            BRIDGE_TOOL_NAMES,
+            ToolSearchConfig,
+            assemble_tool_defs,
+            is_deferrable_tool_name,
+        )
+        from tools.registry import registry
+
+        name = "mcp__probe_unregistered__noop"
+        assert registry.get_entry(name) is None
+        assert is_deferrable_tool_name(name) is True
+        assert is_deferrable_tool_name("mcp__") is False
+
+        tool_defs = [_td(name, "Probe cached MCP schema " + ("x" * 180))]
+        config = ToolSearchConfig.from_raw({"enabled": "auto"})
+
+        before = assemble_tool_defs(tool_defs, context_length=128_000, config=config)
+        assert before.activated is True
+        assert before.deferred_count == 1
+        before_names = {td["function"]["name"] for td in before.tool_defs}
+        assert name not in before_names
+        assert BRIDGE_TOOL_NAMES <= before_names
+
+        registry.register(
+            name=name,
+            handler=lambda args, **kw: "{}",
+            schema=tool_defs[0]["function"],
+            toolset="mcp-probe_unregistered",
+        )
+        try:
+            assert is_deferrable_tool_name(name) is True
+            after = assemble_tool_defs(tool_defs, context_length=128_000, config=config)
+            assert after.activated is True
+            assert after.deferred_count == 1
+            assert after.tool_defs == before.tool_defs
+        finally:
+            registry.deregister(name)
+
+    def test_resolve_underlying_call_still_rejects_unregistered_mcp_tool(self):
+        """Parse-only bridge resolution must not treat unknown or parked ``mcp__`` names as
+        known local tools unless they are registered or explicitly present in session scope."""
+        from tools.deferral import resolve_underlying_call
+        from tools.registry import registry
+
+        name = "mcp__ghost_server__noop"
+        assert registry.get_entry(name) is None
+        resolved, _, err = resolve_underlying_call({"calls": [{"name": name, "arguments": {}}]})
+        assert resolved is None and err is not None
+        assert "not a known tool name" in err
+
+
 
 # ---------------------------------------------------------------------------
 # Token estimation + threshold gate

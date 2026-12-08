@@ -451,19 +451,27 @@ _DIRECT_SURFACE_TOOLSETS = CLIENT_SURFACE_TOOLSETS | TOOLSET_SESSION_PLATFORMS.k
 _DEFAULT_DEFERRED_TOOLS: frozenset[str] = frozenset(DEFAULT_CONFIG["tools"]["tool_search"]["defer"])
 
 
+_MCP_TOOL_NAME_PREFIX = "mcp__"
+
+
 def is_deferrable_tool_name(name: str, defer_tools: Optional[frozenset] = None) -> bool:
     """True if a tool is *eligible* for deferral: named in ``defer_tools`` (curated set or
-    user override), OR an MCP tool, OR neither core nor a session-gated GUI surface (i.e. a
-    plugin tool). Bridge names never defer."""
+    user override), OR an MCP tool (by registered ``mcp-*`` toolset or ``mcp__`` name prefix
+    when schemas arrive before registry registration), OR neither core nor a session-gated GUI
+    surface (i.e. a plugin tool). Bridge names never defer."""
     if name in BRIDGE_TOOL_NAMES:
         return False
     if defer_tools is not None and name in defer_tools:
         return True
     if name in _core_tool_names():
         return False
-    toolset = _registry_toolset(name)  # None (unregistered/malformed) never defers
-    return toolset is not None and (
-        toolset.startswith("mcp-") or toolset not in _DIRECT_SURFACE_TOOLSETS)
+    toolset = _registry_toolset(name)
+    if toolset is not None:
+        return toolset.startswith("mcp-") or toolset not in _DIRECT_SURFACE_TOOLSETS
+    # Unregistered/malformed names never defer, except canonical ``mcp__<server>__<tool>``
+    # schemas that arrive before registry registration (cache restore / dynamic discovery),
+    # preventing inline schema bloat and prompt-cache churn (#164784).
+    return name.startswith(_MCP_TOOL_NAME_PREFIX) and len(name) > len(_MCP_TOOL_NAME_PREFIX)
 
 
 def _tool_def_names(tool_defs: Iterable[dict[str, Any]]) -> Iterable[str]:
@@ -913,7 +921,10 @@ def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[I
     unavailable = session_unavailable_error(name, session_tool_names)
     if unavailable:
         return None, {}, unavailable
-    if not is_deferrable_tool_name(name, load_config_readonly().effective_defer_tools):
+    known_local = _registry_entry(name) is not None or (
+        session_tool_names is not None and name in set(session_tool_names)
+    )
+    if not known_local or not is_deferrable_tool_name(name, load_config_readonly().effective_defer_tools):
         return None, {}, not_deferrable_error(name, session_tool_names)
     return name, raw_args, None
 
