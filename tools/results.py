@@ -44,7 +44,7 @@ from typing import Any, Dict, NamedTuple
 from agent.model_metadata import CHARS_PER_TOKEN
 from agent.redaction.exact_stream import redact_exact_values
 from hermes_constants import hermes_home_key
-from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR, archive_refs_in_text
+from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR, archive_ref_prefixes, archive_refs_in_text
 from tools.registry import _MAX_TOOL_ERROR_CHARS as _TOOL_ERROR_MAX_LEN, registry
 
 logger = logging.getLogger(__name__)
@@ -374,9 +374,10 @@ def _sweep_archive_dir(archive_dir, cutoff: float) -> int:
     if not expired:
         return 0
     referenced = referenced_spillover_names(archive_dir)
+    prefixes = archive_ref_prefixes(referenced) if referenced is not None else ()
     removed = 0
     for f in expired:
-        if referenced is None or f.name in referenced:  # unknown set: fail closed, keep
+        if referenced is None or f.name in referenced or (prefixes and f.name.startswith(prefixes)):  # unknown set: fail closed, keep
             continue
         try:
             f.unlink()
@@ -702,9 +703,14 @@ def archive_compaction_drops(
 
 
 ARCHIVE_LIST_HEADING = "Archived tool output (exact originals; read_file a path to recover one):"
-# Exactly what archive_list_for_summary appends: the heading, then only "- <path>/cache/pruned/<name>" lines.
+DEFAULT_ARCHIVE_LIST_MAX_ENTRIES = 40
+# Exactly what archive_list_for_summary appends: the heading, then "- <path>/cache/pruned/<name>"
+# lines or folded "- <path>/cache/pruned/<prefix>_* (+N older)" lines (#164593).
 _ARCHIVE_LIST_BLOCK_RE = re.compile(
-    r"\n*" + re.escape(ARCHIVE_LIST_HEADING) + r"(?:\n- [^\n]*cache/pruned/[A-Za-z0-9_.-]+)+(?=\n|$)")
+    r"\n*" + re.escape(ARCHIVE_LIST_HEADING)
+    + r"(?:\n- [^\n]*cache/pruned/(?:[A-Za-z0-9_.-]+_\*|[A-Za-z0-9_.-]+)(?: \(\+\d+ older\))?)+(?=\n|$)")
+_PRUNED_STAMP_RE = re.compile(r"_(\d{8}T\d{6}Z)_")
+_PRUNED_SESSION_PREFIX_RE = re.compile(r"^([A-Za-z0-9_.-]+?)_\d{8}T\d{6}Z_")
 
 
 def strip_archive_list(summary: str) -> str:
@@ -720,23 +726,84 @@ def _row_text(row: Any) -> str:
 
 
 def pruned_archive_refs(rows: Any) -> set[str]:
-    """``cache/pruned/<name>`` archives the message *rows* point at."""
+    """``cache/pruned/<name>`` (and folded ``cache/pruned/<prefix>_*``) archives *rows* point at."""
     return {ref for ref in archive_refs_in_text(*map(_row_text, rows)) if ref.startswith(PRUNED_SUBDIR + "/")}
 
 
-def archive_list_for_summary(named: set[str], kept: list[dict[str, Any]]) -> str:
+def _pruned_ref_sort_key(ref: str) -> tuple[str, str]:
+    """Chronological key for ``write_pruned_original`` filenames (newest sorts last), then lexicographic."""
+    match = _PRUNED_STAMP_RE.search(ref)
+    return (match.group(1) if match else "", ref)
+
+
+def _folded_pruned_glob(ref: str) -> str | None:
+    """Fold ``cache/pruned/<session>_<stamp>_...`` into ``cache/pruned/<session>_*`` (or ``None`` when
+    no safe session prefix exists — never returns bare ``*``)."""
+    prefix = PRUNED_SUBDIR + "/"
+    name = ref[len(prefix):] if ref.startswith(prefix) else ref
+    if match := _PRUNED_SESSION_PREFIX_RE.match(name):
+        return f"{prefix}{match.group(1)}_*"
+    head, sep, _ = name.partition("_")
+    return f"{prefix}{head}_*" if sep and head else None
+
+
+def _format_archive_ref_line(home, ref: str, *, older_count: int = 0) -> str:
+    """Format one ``archive_list_for_summary`` bullet without passing ``*`` into host path resolvers."""
+    if ref.endswith("*"):
+        display = _archive_stub_path(str(home / ref[:-1])) + "*"
+        suffix = f" (+{older_count} older)" if older_count > 0 else ""
+        return f"\n- {display}{suffix}"
+    return f"\n- {_archive_stub_path(str(home / ref))}"
+
+
+def archive_list_for_summary(
+    named: set[str], kept: list[dict[str, Any]], *, max_entries: int = DEFAULT_ARCHIVE_LIST_MAX_ENTRIES,
+) -> str:
     """The *named* archives no row of *kept* (the committed transcript, summary included) points at, as a
     deterministic list to append to the committed summary; ``""`` when none. The generated summary may drop
     a pointer: this list keeps the model's recovery path, and the reference the retention sweep reads,
-    whatever the summarizer wrote."""
+    whatever the summarizer wrote.
+
+    Lists at most *max_entries* (default :data:`DEFAULT_ARCHIVE_LIST_MAX_ENTRIES`) newest exact paths and
+    folds older overflow entries into one ``cache/pruned/<session>_*`` glob line per session prefix so
+    long tool-heavy sessions cannot bloat the summary into repeat-compaction thrash (#164593).
+    """
     from hermes_constants import get_hermes_home
 
-    missing = named - pruned_archive_refs(kept)
+    kept_refs = pruned_archive_refs(kept)
+    kept_prefixes = archive_ref_prefixes(kept_refs)
+    missing = {
+        ref for ref in named
+        if ref not in kept_refs and not (
+            kept_prefixes and (ref[:-1] if ref.endswith("*") else ref).startswith(kept_prefixes)
+        )
+    }
     if not missing:
         return ""
+    cap = max(1, int(max_entries))
+    carried_globs = {ref for ref in missing if ref.endswith("*")}
+    exact = sorted(missing - carried_globs, key=_pruned_ref_sort_key)
+
+    folded_counts: dict[str, int] = {glob_ref: 0 for glob_ref in carried_globs}
+    unfolded_overflow: list[str] = []
+    if len(exact) > cap:
+        direct = exact[-cap:]
+        for ref in exact[:-cap]:
+            glob_ref = _folded_pruned_glob(ref)
+            if glob_ref is not None:
+                folded_counts[glob_ref] = folded_counts.get(glob_ref, 0) + 1
+            else:
+                unfolded_overflow.append(ref)
+    else:
+        direct = exact
+
     home = get_hermes_home()
-    return "\n\n" + ARCHIVE_LIST_HEADING + "".join(
-        f"\n- {_archive_stub_path(str(home / ref))}" for ref in sorted(missing))
+    lines = [_format_archive_ref_line(home, ref) for ref in sorted([*direct, *unfolded_overflow])]
+    lines.extend(
+        _format_archive_ref_line(home, glob_ref, older_count=folded_counts[glob_ref])
+        for glob_ref in sorted(folded_counts)
+    )
+    return "\n\n" + ARCHIVE_LIST_HEADING + "".join(lines)
 
 
 def discard_archives(paths: list[str]) -> None:

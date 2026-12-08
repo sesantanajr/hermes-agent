@@ -66,7 +66,7 @@ def remove_session_files(sessions_dir: Optional[Path], session_ids: Sequence[str
 
 def collect_retired_spillover(store, store_home) -> None:
     """Unlink retired archives (spillover, and the proactive prune's originals) no surviving message references (a branch or compression sibling sharing the pointer keeps it until it dies too), then drop the collected candidates. A candidate is a spillover basename or a ``cache/pruned/<name>`` reference. Unknown reference set for a directory: keep its files and candidates."""
-    from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR
+    from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR, archive_ref_prefixes
     from tools.results import referenced_spillover_names
     by_dir: dict[str, list[tuple[str, str]]] = {}
     for key, ref in store.admissions.retired_candidates("spillover"):
@@ -77,9 +77,10 @@ def collect_retired_spillover(store, store_home) -> None:
         archive_dir = Path(store_home) / subdir
         if (referenced := referenced_spillover_names(archive_dir)) is None:
             continue
+        prefixes = archive_ref_prefixes(referenced)
         for key, name in rows:
             try:
-                if name not in referenced:
+                if name not in referenced and not (prefixes and name.startswith(prefixes)):
                     (archive_dir / name).unlink(missing_ok=True)
             except OSError:
                 continue  # stays a candidate for the next delete/prune pass

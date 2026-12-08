@@ -129,7 +129,9 @@ def _next_batch(start, n=24, chars=12_000):
 def test_a_stored_handoff_keeps_its_own_list_and_an_unstored_one_carries_it(home, stored):
     """A stored handoff's archive list stays on its state.db row, so the next summary does not repeat it
     (before the fix each compaction re-listed every earlier path and the summary grew without bound). With no
-    session store the old summary is the list's only copy, so its paths carry forward instead of vanishing."""
+    session store the old summary is the list's only copy, so its paths carry forward (directly or under a
+    folded prefix glob once capped) instead of vanishing."""
+    from session_rules.media import archive_ref_covered
     from session_rules.turns import _DB_PERSISTED_MARKER
     from tools.results import ARCHIVE_LIST_HEADING, pruned_archive_refs
     msgs = _transcript()
@@ -142,7 +144,9 @@ def test_a_stored_handoff_keeps_its_own_list_and_an_unstored_one_carries_it(home
         assert (rnd == 0 or "Read them all." in request) and ARCHIVE_LIST_HEADING not in request, rnd
         (summary_row,) = [m for m in msgs if m.get(COMPRESSED_SUMMARY_METADATA_KEY)]
         listed = pruned_archive_refs([summary_row])
-        assert listed and (not listed & previous if stored else previous <= listed), rnd
+        assert listed and (
+            not listed & previous if stored else all(archive_ref_covered(ref, listed) for ref in previous)
+        ), rnd
         previous = listed
         if stored:
             summary_row[_DB_PERSISTED_MARKER] = True  # what the commit stamps on the live handoff
@@ -166,6 +170,120 @@ def test_an_unstored_handoff_in_the_protected_head_keeps_its_archives_listed():
 
 def test_stripping_removes_only_generated_list_blocks_not_a_quoted_heading():
     from tools.results import ARCHIVE_LIST_HEADING, strip_archive_list
-    block = f"\n\n{ARCHIVE_LIST_HEADING}\n- ~/.hermes/cache/pruned/a.txt\n- ~/.hermes/cache/pruned/b.json"
+    block = (
+        f"\n\n{ARCHIVE_LIST_HEADING}"
+        "\n- ~/.hermes/cache/pruned/a.txt"
+        "\n- ~/.hermes/cache/pruned/b.json"
+        "\n- ~/.hermes/cache/pruned/s1_* (+960 older)"
+    )
     quoted = f'## User said\n"why does {ARCHIVE_LIST_HEADING} keep growing?"\n## Recovery\nread_file the paths'
     assert strip_archive_list(quoted + block + block) == quoted
+
+
+def test_archive_list_caps_at_newest_entries_and_folds_older_session_archives(home):
+    """#164593: a large set of dropped archives lists only the newest N exact paths and folds older
+    entries into one ``cache/pruned/<session>_*`` line per session prefix."""
+    from tools.results import (
+        ARCHIVE_LIST_HEADING,
+        DEFAULT_ARCHIVE_LIST_MAX_ENTRIES,
+        archive_list_for_summary,
+        pruned_archive_refs,
+    )
+
+    named = {
+        f"cache/pruned/sessA_2026120{1 + i // 60}T{i % 24:02d}{i % 60:02d}00Z_terminal_{i:04x}.txt"
+        for i in range(120)
+    }
+    default_rendered = archive_list_for_summary(named, [])
+    default_bullets = [line for line in default_rendered.splitlines() if line.startswith("- ")]
+    assert len(default_bullets) == DEFAULT_ARCHIVE_LIST_MAX_ENTRIES + 1
+    assert any(f"cache/pruned/sessA_* (+{120 - DEFAULT_ARCHIVE_LIST_MAX_ENTRIES} older)" in line for line in default_bullets)
+
+    rendered = archive_list_for_summary(named, [], max_entries=10)
+    assert rendered.startswith("\n\n" + ARCHIVE_LIST_HEADING)
+    bullet_lines = [line for line in rendered.splitlines() if line.startswith("- ")]
+    assert len(bullet_lines) == 11  # 10 newest exact paths + 1 folded session glob
+    assert any("cache/pruned/sessA_* (+110 older)" in line for line in bullet_lines)
+
+    refs = pruned_archive_refs([{"content": rendered}])
+    exact_refs = {ref for ref in refs if not ref.endswith("*")}
+    assert len(exact_refs) == 10
+    assert "cache/pruned/sessA_*" in refs
+    # The newest timestamped archives stayed directly listed.
+    assert "cache/pruned/sessA_20261202T235900Z_terminal_0077.txt" in exact_refs
+
+
+def test_folded_glob_parses_as_reference_only_and_never_matches_markdown_or_bare_star():
+    """Folded ``cache/pruned/<prefix>_*`` globs count as retention references, are excluded from
+    literal retirement candidates, and never turn Markdown italics/bold or bare ``*`` into globs."""
+    from session_rules.media import archive_refs_in_text, retirement_candidates_in_text
+
+    text = (
+        "- ~/.hermes/cache/pruned/s1_* (+50 older)\n"
+        "- ~/.hermes/cache/pruned/s1_20261208T000000Z_read_file_abcd1234.txt\n"
+        "*~/.hermes/cache/pruned/italic.txt* and **~/.hermes/cache/pruned/bold.json**\n"
+        "bare wildcard ~/.hermes/cache/pruned/* must not match"
+    )
+    refs = archive_refs_in_text(text)
+    assert "cache/pruned/s1_*" in refs
+    assert "cache/pruned/s1_20261208T000000Z_read_file_abcd1234.txt" in refs
+    assert "cache/pruned/italic.txt" in refs
+    assert "cache/pruned/bold.json" in refs
+    assert "cache/pruned/*" not in refs
+    assert not any(r.endswith(".txt*") or r.endswith(".json*") for r in refs)
+
+    candidates = retirement_candidates_in_text(text)
+    assert "cache/pruned/s1_*" not in candidates
+    assert "cache/pruned/s1_20261208T000000Z_read_file_abcd1234.txt" in candidates
+
+
+def test_retention_sweep_and_retired_cleanup_respect_folded_globs_without_prefix_leak(home):
+    """Files covered by a folded ``cache/pruned/s1_*`` line survive age sweeps and session-delete
+    retirement, while another session's prefix (``s10_...``) or orphan files are still removed."""
+    import session_retention
+    from persistence import SessionId
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
+    from tools.results import ARCHIVE_LIST_HEADING, cleanup_spillover_cache
+
+    archive_dir = home / "cache" / "pruned"
+    archive_dir.mkdir(parents=True)
+    files = {
+        "s1_20261201T000000Z_read_file_11111111.txt",  # covered by s1_*
+        "s1_20261202T000000Z_read_file_22222222.txt",  # covered by s1_*
+        "s10_20261201T000000Z_read_file_33333333.txt",  # different session: NOT covered by s1_*
+        "orphan.txt",                                   # unreferenced: swept
+    }
+    old = 1_000_000_000
+    for name in files:
+        path = archive_dir / name
+        path.write_text("archived body")
+        os.utime(path, (old, old))
+
+    summary_text = f"## Summary\n\n{ARCHIVE_LIST_HEADING}\n- ~/.hermes/cache/pruned/s1_* (+2 older)"
+    with open_persistence(profile_scope(home=home), eager=True) as store:
+        store.sessions.create(NewSession(SessionId("s1"), "cli"))
+        store.messages.append(SessionId("s1"), NewMessage("user", summary_text))
+        # A deleted sibling session that referenced both a shared s1_ archive and its own s10_ archive.
+        store.sessions.create(NewSession(SessionId("s-del"), "cli"))
+        store.messages.append(SessionId("s-del"), NewMessage(
+            "tool",
+            "~/.hermes/cache/pruned/s1_20261201T000000Z_read_file_11111111.txt "
+            "~/.hermes/cache/pruned/s10_20261201T000000Z_read_file_33333333.txt",
+            tool_call_id="c1",
+            tool_name="read_file",
+        ))
+        store.sessions.delete(SessionId("s-del"), media_root=home / "media")
+        session_retention.collect_retired_spillover(store, home)
+        # Shared s1_ file kept by s1_* glob; s10_ file unlinked despite sharing "s1" prefix without "_".
+        assert (archive_dir / "s1_20261201T000000Z_read_file_11111111.txt").exists()
+        assert not (archive_dir / "s10_20261201T000000Z_read_file_33333333.txt").exists()
+
+    removed = cleanup_spillover_cache(max_age_hours=1)
+    assert removed == 1  # only orphan.txt
+    assert {p.name for p in archive_dir.iterdir()} == {
+        "s1_20261201T000000Z_read_file_11111111.txt",
+        "s1_20261202T000000Z_read_file_22222222.txt",
+    }
+

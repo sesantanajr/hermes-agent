@@ -52,15 +52,17 @@ SPILLOVER_SUBDIR = 'cache/spillover'
 PRUNED_SUBDIR = 'cache/pruned'  # originals of tool results the proactive prune shortened
 _ARCHIVE_NAME_RES = {
     SPILLOVER_SUBDIR: re.compile(r"spillover(?:/|\\+)([A-Za-z0-9_.-]+)"),
-    PRUNED_SUBDIR: re.compile(r"cache/pruned/([A-Za-z0-9_.-]+)"),
+    # Exact filenames plus folded prefix globs (``<prefix>_*``) appended when a summary's archive
+    # list hits its entry cap (#164593); requiring ``_*(?!\*)`` avoids bare ``*`` and Markdown ``*``/``**``.
+    PRUNED_SUBDIR: re.compile(r"cache/pruned/([A-Za-z0-9_.-]+_\*(?!\*)|[A-Za-z0-9_.-]+)"),
 }
 # The substrings every row holding an archive pointer contains: the store's prefilter.
 ARCHIVE_POINTER_MARKERS = ('spillover', 'cache/pruned/')
 
 
 def archive_refs_in_text(*texts) -> set:
-    """``"<subdir>/<name>"`` keys (``cache/spillover/x.txt``, ``cache/pruned/y.json``) of every archive
-    the transcript text points at (empty set on none)."""
+    """``"<subdir>/<name>"`` keys (``cache/spillover/x.txt``, ``cache/pruned/y.json``, or folded
+    ``cache/pruned/<prefix>_*`` globs) of every archive the transcript text points at."""
     refs: set = set()
     for text in texts:
         if not isinstance(text, str):
@@ -70,12 +72,26 @@ def archive_refs_in_text(*texts) -> set:
     return refs
 
 
+def archive_ref_prefixes(refs) -> tuple[str, ...]:
+    """Prefix strings from folded ``<prefix>*`` glob entries in *refs* (empty tuple when none)."""
+    return tuple(ref[:-1] for ref in refs if isinstance(ref, str) and ref.endswith("*") and len(ref) > 1)
+
+
+def archive_ref_covered(ref: str, referenced) -> bool:
+    """True when *ref* (exact name or folded ``<prefix>*`` glob) is covered by *referenced*."""
+    if ref in referenced:
+        return True
+    prefixes = archive_ref_prefixes(referenced)
+    probe = ref[:-1] if ref.endswith("*") else ref
+    return bool(prefixes) and probe.startswith(prefixes)
+
+
 def retirement_candidates_in_text(*texts) -> set:
     """The retirement-candidate values of the archives *texts* point at: a spillover archive by its
     basename (the form every store recorded before prune originals), a prune original by its
-    ``cache/pruned/<name>`` reference."""
+    ``cache/pruned/<name>`` reference. Folded ``*`` globs are never literal retirement candidates."""
     spill = SPILLOVER_SUBDIR + "/"
-    return {ref.removeprefix(spill) for ref in archive_refs_in_text(*texts)}
+    return {ref.removeprefix(spill) for ref in archive_refs_in_text(*texts) if not ref.endswith("*")}
 
 
 def spillover_names_in_text(*texts) -> set:
